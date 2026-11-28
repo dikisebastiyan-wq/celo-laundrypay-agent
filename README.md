@@ -84,43 +84,95 @@ RPC publik Celo mainnet (chainId `0xa4ec` = 42220, terverifikasi 28 Nov 2026):
   saldo CELO di Celo mainnet saat ini **0** (cek 28 Nov 2026). Klaim faucet butuh dibuka di
   browser + masukkan kode — belum diklaim.
 
-## Arsitektur (rencana)
+## Arsitektur (terimplementasi — 28 Nov 2026)
 
 ```
-Pemasukan USDT ──▶ LaundryPayout vault (kontrak ini) ──▶ agen off-chain:
+Pemasukan USDT ──▶ LaundryPayout vault (kontrak) ──▶ agen off-chain (scripts/payout-agent.mjs):
                                                           1. minta RFQ Textile FX (USDT→IDRX)
-                                                          2. eksekusi swap (tx ber-attribution-tag)
-                                                          3. panggil executePayout() → IDRX ke penerima
-                                                          4. catat job + tx hash di README / demo
+                                                          2. eksekusi swap via LimitOrderReactor (tx ber-attribution-tag)
+                                                          3. deposit IDRX ke vault + panggil executePayout() → IDRX ke penerima
+                                                          4. catat job + tx hash di runs/ledger.json
 ```
 
-- `contracts/LaundryPayout.sol` — vault: terima USDT, otorisasi agen, payout IDRX ke penerima
-  di luar tim, event per payout. **Kerangka awal, BELUM audit, BELUM deploy.**
-- `scripts/payout-agent.mjs` — kerangka agen off-chain (RFQ → swap → payout → log).
+- `contracts/LaundryPayout.sol` — vault: deposit token, otorisasi agen, payout IDRX ke
+  penerima, event per payout, pause darurat, rescue USDT. **Ter-compile, 12 unit test lolos.**
+- `scripts/payout-agent.mjs` — agen off-chain lengkap: mode `--check` (doctor),
+  `--dry-run` (preview RFQ saja), dan eksekusi job dari `jobs.json`. Guard: attribution
+  tag wajib, caps per-job/harian, floor koridor 1 USDT, penerima di luar tim (kecuali
+  `--allow-demo-recipient`). Semua tx dikirim lewat satu jalur `sendTagged()`.
+- `scripts/lib/textile.mjs` — klien Textile FX RFQ v2 (`preview` gratis tanpa wallet,
+  `request` firm quote dengan `takerProof` EIP-712 bila diminta server, `submit`, `status`,
+  `cancel`). Selalu broadcast `transactions.swap` dari quote; `includeAttribution` OFF.
+- `scripts/lib/attribution.mjs` — implementasi lokal ERC-8021 Schema 0 (tanpa dependensi):
+  `toDataSuffix` / `fromDataSuffix` / `appendTag`, terverifikasi lawan vektor referensi.
+- `scripts/deploy.mjs` — deploy vault + `setAgent` + registrasi ERC-8004, default DRY-RUN
+  (simulasi `callStatic` saja); `--execute` baru broadcast. Tulis `deployments/celo-42220.json`.
+- `agent.json` — file registrasi ERC-8004 (akan jadi `tokenURI` saat register).
+- `jobs.json` — job demo-001: penerima wallet agen (demo), 1 USDT → 1.700.000 base IDRX.
 - Registrasi ERC-8004 + attribution tag dilakukan SEBELUM transaksi pertama yang mau dihitung.
 - Demo: video + README dengan tx hash mainnet nyata + penerima nyata.
+
+## Hasil test (28 Nov 2026 — semua lolos)
+
+- `node scripts/test-attribution.mjs`: **7/7 checks passed** (vektor referensi ERC-8021,
+  multi-code, appendTag, tolak suffix ganda, tolak kode invalid).
+- `forge build`: sukses (Solc 0.8.20). `forge test`: **17/17 passed**
+  (12 unit + 5 fork mainnet via forno): kontrak real punya code, payout token real,
+  calldata bertag berhasil, desimal token real, **register ERC-8004 di registry asli
+  berhasil (agentId 10165 di fork)**.
+- **Fork lokal anvil (blok 83.926.749) — alur penuh via `forge create` + `cast`:**
+  deploy vault `0x4e44C46B483A0b5238Ca83AF8477978fd6ce9A73` → `setAgent` ✓ →
+  `register(string)` ERC-8004 → agentId **10165**, `ownerOf`/`tokenURI` terverifikasi ✓ →
+  agen didanai 1.700.000 base IDRX (dari holder nyata via impersonasi fork) →
+  approve + `deposit` + `createJob` (jobId 0, penerima demo `0x9064…`) ✓ →
+  `executePayout` dengan calldata bertag ERC-8021 (`celo_deadbeefcafe`) → status 1,
+  **penerima terima tepat 1.700.000 base IDRX (17.000 IDR), saldo vault 0** ✓.
+- **Textile RFQ live terverifikasi (curl):** preview 1 USDT → 1.847.769 base IDRX (fee 199);
+  firm request tanpa `takerProof` → **HTTP 401 `proof_of_control_required`** (sesuai
+  ekspektasi — klien menandatangani proof EIP-712 otomatis bila diminta).
+
+## Temuan penting (28 Nov 2026)
+
+- **Floor koridor 1 USDT:** `minSell` USDT→IDRX = 1.000.000 base = **1 USDT**.
+  Faucet USDT hanya 0,10 → TIDAK CUKUP untuk firm quote / swap nyata pertama.
+  **Butuh top-up ~1 USDT ke wallet agen** sebelum swap nyata pertama.
+- **`resolveAgent` registry ERC-8004 revert untuk wallet EOA** (dibuktikan fork test):
+  implementasi registry yang ter-deploy memanggil alamat agen (EOA tanpa code) —
+  skrip kami TIDAK memakai `resolveAgent`; pakai `balanceOf` + event `Transfer` sebagai gantinya.
+- **Anvil fork Celo + akun default Foundry (0xf39F…):** semua tx ditolak
+  "Insufficient funds" meski saldo tampil 10.000 CELO (nonce akun itu 232 di mainnet —
+  state fork bentrok dengan override lokal). Solusi: pakai alamat fresh + `anvil_setBalance`
+  (dev-only, tidak berpengaruh ke mainnet). `deploy.mjs` di mainnet tidak kena ini.
+- **Menjalankan agen butuh `npm install` (ethers saja)** — instalasi paket sempat kena
+  flag execution-risk sistem (28 Nov), jadi `node_modules/` sengaja TIDAK di-commit dan
+  skrip Node belum bisa dijalankan di VM ini sampai install disetujui. Semua logika
+  sudah terverifikasi lewat Foundry + `cast` + test Node tanpa dependensi.
 
 ## Status
 
 - [x] Riset + verifikasi resmi selesai (28 Nov 2026)
 - [x] Repo kerangka dibuat (kontrak + skrip agen + rencana)
-- [ ] Klaim faucet CELO + USDT (butuh browser — kode di atas)
-- [ ] Registrasi di loops.house (butuh browser + repo GitHub publik)
-- [ ] Registrasi ERC-8004 + attribution tag
-- [ ] Implementasi penuh agen (RFQ Textile FX → swap → payout)
+- [x] Repo GitHub publik LIVE: https://github.com/dikisebastiyan-wq/celo-laundrypay-agent
+- [x] Agen off-chain lengkap (RFQ → swap → payout, guard + tag ERC-8021)
+- [x] Deploy script siap (dry-run default) + registrasi ERC-8004
+- [x] Test fork penuh lolos (17/17 Foundry + alur anvil via cast)
+- [ ] Klaim faucet CELO + USDT (sedang diklaim lewat browser di tugas terpisah)
+- [ ] `npm install` (ethers) disetujui → jalankan `payout-agent.mjs --check` / `--dry-run`
+- [ ] Deploy mainnet + registrasi ERC-8004 (butuh CELO gas dari faucet)
+- [ ] Registrasi di loops.house (butuh browser + tag `celo_` resmi dari registrasi)
+- [ ] Top-up ~1 USDT (floor koridor — faucet 0,10 tidak cukup)
 - [ ] Payout nyata pertama ke penerima di luar tim (IDRX)
 - [ ] Demo video + submit sebelum 7 Des 17:00 WITA
 
-## Yang butuh tindakan user
+## Yang masih kurang sebelum deploy mainnet
 
-1. **Klaim faucet** dari browser (atau beri akses): buka 2 link faucet, masukkan kode.
-2. **Repo GitHub publik** — push repo ini ke GitHub `dikisebastiyan-wq` (akun sudah ada),
-   karena registrasi mensyaratkan repo publik.
-3. **Registrasi loops.house** — daftar proyek (butuh browser/login).
-4. **Penerima payout nyata** — tentukan supplier/freelancer Hashtag Laundry yang dibayar IDRX
-   (nama + alamat Celo-nya), karena track 1 mensyaratkan penerima di luar tim.
-5. (Opsional, track 3) **Verifikasi Self Agent ID** — butuh dokumen identitas di aplikasi Self
-   dari HP user.
+1. **CELO gas** — saldo wallet agen 0; faucet 0,25 CELO sedang diklaim (tugas terpisah).
+2. **Tag ERC-8021 resmi** — `celo_` + 12 hex dari registrasi loops.house (belum didapat);
+   skrip menolak tag uji di mainnet kecuali `--allow-test-tag`.
+3. **Top-up ~1 USDT** — floor firm quote Textile (lihat Temuan di atas).
+4. **Penerima payout nyata di luar tim** — saat ini `jobs.json` memakai wallet agen
+   sebagai penerima DEMO; ganti ke supplier/freelancer nyata sebelum payout mainnet.
+5. **`npm install`** — ethers saja (lihat Temuan di atas).
 
 ## Aturan
 
