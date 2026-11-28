@@ -1,0 +1,1 @@
+{"dependencies":{"ethers":"^6.13.0"},"description":"LaundryPay agent — USDT -> IDRX payouts via Textile FX on Celo mainnet (Agents Open for Business hackathon, Track 1 Stablecoin Corridors)","name":"laundrypay-agent","private":true,"scripts":{"agent":"node scripts/payout-agent.mjs"},"type":"module","version":"0.1.0"}
